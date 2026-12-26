@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -77,13 +79,11 @@ def test_cli_main(capsys):
         "tools": [],
         "model": "mock_model",
         "additional_authorized_imports": None,
+        "stream_outputs": True,
     }
     # agent.run
     assert len(mock_code_agent.return_value.run.call_args_list) == 1
     assert mock_code_agent.return_value.run.call_args.args == ("test_prompt",)
-    # print
-    captured = capsys.readouterr()
-    assert "Running agent with these tools: []" in captured.out
 
 
 def test_vision_web_browser_main():
@@ -112,3 +112,15 @@ def test_vision_web_browser_main():
     # agent.run
     assert len(mock_code_agent.return_value.run.call_args_list) == 1
     assert mock_code_agent.return_value.run.call_args.args == ("test_prompt" + helium_instructions,)
+
+
+def test_python_m_smolagents_help():
+    result = subprocess.run(
+        [sys.executable, "-W", "error::RuntimeWarning", "-m", "smolagents", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (
+        f"python -m smolagents --help exited {result.returncode}.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert "smolagent" in result.stdout, f"Expected 'smolagent' in usage output, got:\n{result.stdout}"

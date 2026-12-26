@@ -103,6 +103,11 @@ class BaseTool(ABC):
         pass
 
 
+# Gradio file components whose python type in the Space API schema may not be "filepath": recognized by name instead.
+# The schema capitalizes component names (e.g. "Imageeditor", not "ImageEditor"): use that form when adding one.
+SPACE_FILE_COMPONENTS = {"Image", "Video", "Gallery"}
+
+
 class Tool(BaseTool):
     """
     A base class for the functions used by the agent. Subclass this and implement the `forward` method as well as the
@@ -565,7 +570,7 @@ class Tool(BaseTool):
             local_files_only=kwargs.get("local_files_only"),
         )
 
-        tool_code = Path(tool_file).read_text()
+        tool_code = Path(tool_file).read_text(encoding="utf-8")
         return Tool.from_code(tool_code, **kwargs)
 
     @classmethod
@@ -600,7 +605,7 @@ class Tool(BaseTool):
     def from_space(
         space_id: str,
         name: str,
-        description: str,
+        description: str = "",
         api_name: str | None = None,
         token: str | None = None,
     ):
@@ -649,13 +654,15 @@ class Tool(BaseTool):
                 self,
                 space_id: str,
                 name: str,
-                description: str,
+                description: str = "",
                 api_name: str | None = None,
                 token: str | None = None,
             ):
                 self.name = name
                 self.description = description
-                self.client = Client(space_id, hf_token=token)
+                # gradio_client 2.0 renamed the `hf_token` argument to `token`: pass the one the installed version accepts
+                token_argument = "token" if "token" in inspect.signature(Client.__init__).parameters else "hf_token"
+                self.client = Client(space_id, **{token_argument: token})
                 space_api = self.client.view_api(return_format="dict", print_info=False)
                 assert isinstance(space_api, dict)
                 space_description = space_api["named_endpoints"]
@@ -673,6 +680,21 @@ class Tool(BaseTool):
                 except KeyError:
                     raise KeyError(f"Could not find specified {api_name=} among available api names.")
                 self.inputs = {}
+                # Only file inputs may receive local paths or URLs to upload: a text input keeps them as plain text
+                self.parameter_names = [
+                    parameter["parameter_name"] for parameter in space_description_api["parameters"]
+                ]
+                self.file_parameter_names = {
+                    parameter["parameter_name"]
+                    for parameter in space_description_api["parameters"]
+                    if self.is_file_parameter(parameter)
+                }
+                # Parameters that may carry gradio file objects inside a structured value, e.g. a MultimodalTextbox
+                self.file_accepting_parameter_names = self.file_parameter_names | {
+                    parameter["parameter_name"]
+                    for parameter in space_description_api["parameters"]
+                    if "filepath" in parameter.get("python_type", {}).get("type", "")
+                }
                 for parameter in space_description_api["parameters"]:
                     parameter_type = parameter["type"]["type"]
                     if parameter_type == "object":
@@ -691,6 +713,17 @@ class Tool(BaseTool):
                     self.output_type = "any"
                 self.is_initialized = True
 
+            @staticmethod
+            def is_file_parameter(parameter: dict) -> bool:
+                # Gradio renders its FileData type as "filepath" in the parameter's python type. Match it exactly: a
+                # composite input like a MultimodalTextbox ("dict(text: str, files: list[filepath])") is not a file.
+                # Components like Image describe their file type differently: recognize them by component name.
+                python_type = parameter.get("python_type", {}).get("type", "")
+                return (
+                    python_type in ("filepath", "list[filepath]")
+                    or parameter.get("component") in SPACE_FILE_COMPONENTS
+                )
+
             def sanitize_argument_for_prediction(self, arg):
                 from gradio_client.utils import is_http_url_like
                 from PIL.Image import Image
@@ -707,13 +740,35 @@ class Tool(BaseTool):
                     arg = handle_file(arg)
                 return arg
 
+            @staticmethod
+            def reject_file_objects(parameter_name, arg):
+                # gradio_client uploads every file object (a dict with gradio.FileData meta) found anywhere in an
+                # argument: refuse them for parameters that do not accept files. Use its own traversal and check, so
+                # that this matches exactly what it would upload.
+                from gradio_client.utils import is_file_obj_with_meta, traverse
+
+                def reject(file_object):
+                    raise ValueError(
+                        f"Argument {parameter_name!r} contains a file object, but this Space parameter does not accept files."
+                    )
+
+                traverse(arg, reject, is_file_obj_with_meta)
+
+            def preprocess_argument(self, parameter_name, arg):
+                if parameter_name in self.file_parameter_names:
+                    return self.sanitize_argument_for_prediction(arg)
+                if parameter_name not in self.file_accepting_parameter_names:
+                    self.reject_file_objects(parameter_name, arg)
+                return arg
+
             def forward(self, *args, **kwargs):
                 # Preprocess args and kwargs:
                 args = list(args)
                 for i, arg in enumerate(args):
-                    args[i] = self.sanitize_argument_for_prediction(arg)
+                    parameter_name = self.parameter_names[i] if i < len(self.parameter_names) else f"#{i}"
+                    args[i] = self.preprocess_argument(parameter_name, arg)
                 for arg_name, arg in kwargs.items():
-                    kwargs[arg_name] = self.sanitize_argument_for_prediction(arg)
+                    kwargs[arg_name] = self.preprocess_argument(arg_name, arg)
 
                 output = self.client.predict(*args, api_name=self.api_name, **kwargs)
                 if isinstance(output, tuple) or isinstance(output, list):
@@ -722,11 +777,11 @@ class Tool(BaseTool):
                     output = output[
                         0
                     ]  # Sometime the space also returns the generation seed, in which case the result is at index 0
-                IMAGE_EXTENTIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-                AUDIO_EXTENTIONS = [".mp3", ".wav", ".ogg", ".m4a", ".flac"]
-                if isinstance(output, str) and any([output.endswith(ext) for ext in IMAGE_EXTENTIONS]):
+                IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                AUDIO_EXTENSIONS = [".mp3", ".wav", ".ogg", ".m4a", ".flac"]
+                if isinstance(output, str) and any([output.endswith(ext) for ext in IMAGE_EXTENSIONS]):
                     output = AgentImage(output)
-                elif isinstance(output, str) and any([output.endswith(ext) for ext in AUDIO_EXTENTIONS]):
+                elif isinstance(output, str) and any([output.endswith(ext) for ext in AUDIO_EXTENSIONS]):
                     output = AgentAudio(output)
                 return output
 
@@ -976,7 +1031,7 @@ class ToolCollection:
             trust_remote_code (`bool`, *optional*, defaults to `False`):
                 Whether to trust the execution of code from tools defined on the MCP server.
                 This option should only be set to `True` if you trust the MCP server,
-                and undertand the risks associated with running remote code on your local machine.
+                and understand the risks associated with running remote code on your local machine.
                 If set to `False`, loading tools from MCP will fail.
             structured_output (`bool`, *optional*, defaults to `False`):
                 Whether to enable structured output features for MCP tools. If True, enables:

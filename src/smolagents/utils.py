@@ -61,17 +61,32 @@ BASE_BUILTIN_MODULES = [
 ]
 
 
-def escape_code_brackets(text: str) -> str:
-    """Escapes square brackets in code segments while preserving Rich styling tags."""
+def sanitize_for_rich(value) -> str:
+    """
+    Convert arbitrary values (including bytes / control characters) into a safe string for Rich.
+    - Decodes bytes-like inputs using UTF-8 with replacement.
+    - Escapes bracket sequences that could be interpreted as markup while preserving valid Rich tags.
+    - Replaces ASCII control characters (except common whitespace) with visible escape sequences.
+    """
+    if value is None:
+        s = ""
+    elif isinstance(value, str):
+        s = value
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        s = bytes(value).decode("utf-8", errors="replace")
+    else:
+        s = str(value)
 
-    def replace_bracketed_content(match):
-        content = match.group(1)
-        cleaned = re.sub(
-            r"bold|red|green|blue|yellow|magenta|cyan|white|black|italic|dim|\s|#[0-9a-fA-F]{6}", "", content
-        )
-        return f"\\[{content}\\]" if cleaned.strip() else f"[{content}]"
-
-    return re.sub(r"\[([^\]]*)\]", replace_bracketed_content, text)
+    out: list[str] = []
+    for ch in s:
+        code = ord(ch)
+        if ch in ("\n", "\t", "\r"):
+            out.append(ch)
+        elif code < 32 or code == 127:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class AgentError(Exception):
@@ -240,6 +255,8 @@ MAX_LENGTH_TRUNCATE_CONTENT = 20000
 
 
 def truncate_content(content: str, max_length: int = MAX_LENGTH_TRUNCATE_CONTENT) -> str:
+    if max_length <= 0:
+        return ""
     if len(content) <= max_length:
         return content
     else:
@@ -444,7 +461,7 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 from {{managed_agent_relative_path}}tools.{{ tool.name }} import {{ tool.__class__.__name__ }} as {{ tool.name | camelcase }}
 {% endfor %}
 {% for managed_agent in managed_agents.values() -%}
-from {{managed_agent_relative_path}}managed_agents.{{ managed_agent.name }}.app import agent_{{ managed_agent.name }}
+from {{managed_agent_relative_path}}managed_agents.{{ managed_agent.name }}.app import create_agent as create_agent_{{ managed_agent.name }}
 {% endfor %}
 
 model = {{ agent_dict['model']['class'] }}(
@@ -459,16 +476,21 @@ model = {{ agent_dict['model']['class'] }}(
 with open(os.path.join(CURRENT_DIR, "prompts.yaml"), 'r') as stream:
     prompt_templates = yaml.safe_load(stream)
 
-{{ agent_name }} = {{ class_name }}(
-    model=model,
-    tools=[{% for tool_name in tools.keys() if tool_name != "final_answer" %}{{ tool_name }}{% if not loop.last %}, {% endif %}{% endfor %}],
-    managed_agents=[{% for subagent_name in managed_agents.keys() %}agent_{{ subagent_name }}{% if not loop.last %}, {% endif %}{% endfor %}],
-    {% for attribute_name, value in agent_dict.items() if attribute_name not in ["class", "model", "tools", "prompt_templates", "authorized_imports", "managed_agents", "requirements"] -%}
-    {{ attribute_name }}={{ value|repr }},
-    {% endfor %}prompt_templates=prompt_templates
-)
+
+def create_agent():
+    return {{ class_name }}(
+        model=model,
+        tools=[{% for tool_name in tools.keys() if tool_name != "final_answer" %}{{ tool_name }}{% if not loop.last %}, {% endif %}{% endfor %}],
+        managed_agents=[{% for subagent_name in managed_agents.keys() %}create_agent_{{ subagent_name }}(){% if not loop.last %}, {% endif %}{% endfor %}],
+        {% for attribute_name, value in agent_dict.items() if attribute_name not in ["class", "model", "tools", "prompt_templates", "authorized_imports", "managed_agents", "requirements"] -%}
+        {{ attribute_name }}={{ value|repr }},
+        {% endfor %}prompt_templates=prompt_templates
+    )
+
+
 if __name__ == "__main__":
-    GradioUI({{ agent_name }}).launch()
+    # Each session of the app gets its own agent
+    GradioUI(create_agent).launch()
 """.strip()
 
 

@@ -23,6 +23,8 @@ import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -55,6 +57,7 @@ ERRORS = {
 DEFAULT_MAX_LEN_OUTPUT = 50000
 MAX_OPERATIONS = 10000000
 MAX_WHILE_ITERATIONS = 1000000
+MAX_EXECUTION_TIME_SECONDS = 30
 ALLOWED_DUNDER_METHODS = ["__init__", "__str__", "__repr__"]
 
 
@@ -273,6 +276,50 @@ class ReturnException(Exception):
         self.value = value
 
 
+class ExecutionTimeoutError(Exception):
+    """Exception raised when code execution exceeds the maximum allowed time."""
+
+    pass
+
+
+def timeout(timeout_seconds: int):
+    """
+    Decorator to limit the execution time of a function using threading.
+
+    This implementation is cross-platform (works on Windows) and thread-safe (works when
+    called from any thread, not just the main thread), unlike signal-based approaches.
+
+    Args:
+        timeout_seconds (`int`): Maximum time in seconds allowed for function execution.
+
+    Raises:
+        ExecutionTimeoutError: If the function execution exceeds the timeout period.
+
+    Note:
+        If a timeout occurs, the thread running the function cannot be forcefully killed
+        in Python, so it will continue running in the background until completion. However,
+        the caller will receive a TimeoutError and can continue execution.
+    """
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            # Create a new ThreadPoolExecutor for each call to avoid threading issues
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(func, *args, **kwargs)
+                try:
+                    result = future.result(timeout=timeout_seconds)
+                    return result
+                except FuturesTimeoutError:
+                    raise ExecutionTimeoutError(
+                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
+                    )
+
+        return wrapper
+
+    return decorator
+
+
 def get_iterable(obj):
     if isinstance(obj, list):
         return obj
@@ -373,12 +420,47 @@ def evaluate_lambda(
     custom_tools: dict[str, Callable],
     authorized_imports: list[str],
 ) -> Callable:
-    args = [arg.arg for arg in lambda_expression.args.args]
+    arguments = lambda_expression.args
+    positional = [arg.arg for arg in arguments.posonlyargs] + [arg.arg for arg in arguments.args]
+    default_values = [
+        evaluate_ast(d, state, static_tools, custom_tools, authorized_imports) for d in arguments.defaults
+    ]
+    defaults = dict(zip(positional[len(positional) - len(default_values) :], default_values)) if default_values else {}
+    kwonly_defaults = [
+        None if default is None else evaluate_ast(default, state, static_tools, custom_tools, authorized_imports)
+        for default in arguments.kw_defaults
+    ]
+    posonly_count = len(arguments.posonlyargs)
+    vararg_name = arguments.vararg.arg if arguments.vararg else None
+    kwarg_name = arguments.kwarg.arg if arguments.kwarg else None
 
-    def lambda_func(*values: Any) -> Any:
+    def lambda_func(*values: Any, **kwargs: Any) -> Any:
+        if vararg_name is None and len(values) > len(positional):
+            raise InterpreterError(f"lambda takes {len(positional)} positional arguments but {len(values)} were given")
+
         new_state = state.copy()
-        for arg, value in zip(args, values):
-            new_state[arg] = value
+        extra_kwargs = dict(kwargs)
+        # A parameter is a local name, so its default must shadow any outer value.
+        # Install the defaults first and let explicit bindings overwrite them.
+        new_state.update(defaults)
+        # Positional arguments bind in order, including the positional-only ones.
+        for name, value in zip(positional, values):
+            new_state[name] = value
+        # Remaining positional-or-keyword parameters may arrive as keywords.
+        for index in range(len(values), len(positional)):
+            name = positional[index]
+            if index >= posonly_count and name in extra_kwargs:
+                new_state[name] = extra_kwargs.pop(name)
+        if vararg_name is not None:
+            new_state[vararg_name] = tuple(values[len(positional) :])
+        # Use the AST entry to tell "no default" apart from an explicit default of None.
+        for arg, default, default_ast in zip(arguments.kwonlyargs, kwonly_defaults, arguments.kw_defaults):
+            if arg.arg in extra_kwargs:
+                new_state[arg.arg] = extra_kwargs.pop(arg.arg)
+            elif default_ast is not None:
+                new_state[arg.arg] = default
+        if kwarg_name is not None:
+            new_state[kwarg_name] = extra_kwargs
         return evaluate_ast(
             lambda_expression.body,
             new_state,
@@ -399,6 +481,9 @@ def evaluate_while(
 ) -> None:
     iterations = 0
     while evaluate_ast(while_loop.test, state, static_tools, custom_tools, authorized_imports):
+        iterations += 1
+        if iterations > MAX_WHILE_ITERATIONS:
+            raise InterpreterError(f"Maximum number of {MAX_WHILE_ITERATIONS} iterations in While loop exceeded")
         for node in while_loop.body:
             try:
                 evaluate_ast(node, state, static_tools, custom_tools, authorized_imports)
@@ -406,9 +491,6 @@ def evaluate_while(
                 return None
             except ContinueException:
                 break
-        iterations += 1
-        if iterations > MAX_WHILE_ITERATIONS:
-            raise InterpreterError(f"Maximum number of {MAX_WHILE_ITERATIONS} iterations in While loop exceeded")
     return None
 
 
@@ -756,16 +838,44 @@ def set_value(
         if target.id in static_tools:
             raise InterpreterError(f"Cannot assign to name '{target.id}': doing this would erase the existing tool!")
         state[target.id] = value
-    elif isinstance(target, ast.Tuple):
-        if not isinstance(value, tuple):
-            if hasattr(value, "__iter__") and not isinstance(value, (str, bytes)):
-                value = tuple(value)
-            else:
-                raise InterpreterError("Cannot unpack non-tuple value")
-        if len(target.elts) != len(value):
-            raise InterpreterError("Cannot unpack tuple of wrong size")
-        for i, elem in enumerate(target.elts):
-            set_value(elem, value[i], state, static_tools, custom_tools, authorized_imports)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        # Unpacking assignment, matching CPython: any iterable is accepted, and a single
+        # starred target absorbs the surplus into a list (e.g. `a, *b = [1, 2, 3]`).
+        elts = target.elts
+        starred_positions = [i for i, elem in enumerate(elts) if isinstance(elem, ast.Starred)]
+        if len(starred_positions) > 1:
+            raise InterpreterError("multiple starred expressions in assignment")
+        try:
+            values = list(value)
+        except TypeError:
+            raise InterpreterError(f"cannot unpack non-iterable {type(value).__name__} object") from None
+        if starred_positions:
+            star_index = starred_positions[0]
+            n_after = len(elts) - star_index - 1
+            if len(values) < star_index + n_after:
+                raise InterpreterError(
+                    f"not enough values to unpack (expected at least {star_index + n_after}, got {len(values)})"
+                )
+            split_after = len(values) - n_after
+            for elem, val in zip(elts[:star_index], values[:star_index]):
+                set_value(elem, val, state, static_tools, custom_tools, authorized_imports)
+            set_value(
+                elts[star_index].value,
+                values[star_index:split_after],
+                state,
+                static_tools,
+                custom_tools,
+                authorized_imports,
+            )
+            for elem, val in zip(elts[star_index + 1 :], values[split_after:]):
+                set_value(elem, val, state, static_tools, custom_tools, authorized_imports)
+        else:
+            if len(values) < len(elts):
+                raise InterpreterError(f"not enough values to unpack (expected {len(elts)}, got {len(values)})")
+            if len(values) > len(elts):
+                raise InterpreterError(f"too many values to unpack (expected {len(elts)})")
+            for elem, val in zip(elts, values):
+                set_value(elem, val, state, static_tools, custom_tools, authorized_imports)
     elif isinstance(target, ast.Subscript):
         obj = evaluate_ast(target.value, state, static_tools, custom_tools, authorized_imports)
         key = evaluate_ast(target.slice, state, static_tools, custom_tools, authorized_imports)
@@ -1196,20 +1306,26 @@ def evaluate_with(
     contexts = []
     for item in with_node.items:
         context_expr = evaluate_ast(item.context_expr, state, static_tools, custom_tools, authorized_imports)
+        enter_result = context_expr.__enter__()
+        contexts.append(context_expr)
         if item.optional_vars:
-            state[item.optional_vars.id] = context_expr.__enter__()
-            contexts.append(state[item.optional_vars.id])
-        else:
-            context_var = context_expr.__enter__()
-            contexts.append(context_var)
+            state[item.optional_vars.id] = enter_result
 
     try:
         for stmt in with_node.body:
             evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
     except Exception as e:
+        # exc_info tracks the active exception as we unwind (from innermost context manager)
+        # Resetting it to (None, None, None) signals suppression to the remaining outer managers
+        exc_info = (type(e), e, e.__traceback__)
         for context in reversed(contexts):
-            context.__exit__(type(e), e, e.__traceback__)
-        raise
+            try:
+                if context.__exit__(*exc_info):
+                    exc_info = (None, None, None)  # suppressed; outer CMs see no exception
+            except Exception as exit_exc:
+                exc_info = (type(exit_exc), exit_exc, exit_exc.__traceback__)  # new exc replaces active
+        if exc_info[1] is not None:
+            raise exc_info[1].with_traceback(exc_info[2])
     else:
         for context in reversed(contexts):
             context.__exit__(None, None, None)
@@ -1516,7 +1632,13 @@ def evaluate_ast(
         raise InterpreterError(f"{expression.__class__.__name__} is not supported.")
 
 
-class FinalAnswerException(Exception):
+class FinalAnswerException(BaseException):
+    """Exception raised when final_answer is called.
+
+    Inherits from BaseException instead of Exception to prevent being caught
+    by generic `except Exception` clauses in agent-generated code.
+    """
+
     def __init__(self, value):
         self.value = value
 
@@ -1528,6 +1650,7 @@ def evaluate_python_code(
     state: dict[str, Any] | None = None,
     authorized_imports: list[str] = BASE_BUILTIN_MODULES,
     max_print_outputs_length: int = DEFAULT_MAX_LEN_OUTPUT,
+    timeout_seconds: int | None = MAX_EXECUTION_TIME_SECONDS,
 ):
     """
     Evaluate a python expression using the content of the variables stored in a state and only evaluating a given set
@@ -1548,22 +1671,22 @@ def evaluate_python_code(
             A dictionary mapping variable names to values. The `state` should contain the initial inputs but will be
             updated by this function to contain all variables as they are evaluated.
             The print outputs will be stored in the state under the key "_print_outputs".
+        timeout_seconds (`int`, *optional*, defaults to `MAX_EXECUTION_TIME_SECONDS`):
+            Maximum time in seconds allowed for code execution. Set to `None` to disable timeout.
     """
     try:
         expression = ast.parse(code)
     except SyntaxError as e:
         raise InterpreterError(
-            f"Code parsing failed on line {e.lineno} due to: {type(e).__name__}\n"
+            f"Code parsing failed on line {e.lineno} due to: {type(e).__name__}: {str(e)}\n"
             f"{e.text}"
-            f"{' ' * (e.offset or 0)}^\n"
-            f"Error: {str(e)}"
+            f"{' ' * (e.offset or 0)}^"
         )
 
     if state is None:
         state = {}
     static_tools = static_tools.copy() if static_tools is not None else {}
     custom_tools = custom_tools if custom_tools is not None else {}
-    result = None
     state["_print_outputs"] = PrintContainer()
     state["_operations_count"] = {"counter": 0}
 
@@ -1575,27 +1698,36 @@ def evaluate_python_code(
 
         static_tools["final_answer"] = final_answer
 
-    try:
-        for node in expression.body:
-            result = evaluate_ast(node, state, static_tools, custom_tools, authorized_imports)
-        state["_print_outputs"].value = truncate_content(
-            str(state["_print_outputs"]), max_length=max_print_outputs_length
-        )
-        is_final_answer = False
-        return result, is_final_answer
-    except FinalAnswerException as e:
-        state["_print_outputs"].value = truncate_content(
-            str(state["_print_outputs"]), max_length=max_print_outputs_length
-        )
-        is_final_answer = True
-        return e.value, is_final_answer
-    except Exception as e:
-        state["_print_outputs"].value = truncate_content(
-            str(state["_print_outputs"]), max_length=max_print_outputs_length
-        )
-        raise InterpreterError(
-            f"Code execution failed at line '{ast.get_source_segment(code, node)}' due to: {type(e).__name__}: {e}"
-        )
+    # Define the actual execution logic
+    def _execute_code():
+        result = None
+        try:
+            for node in expression.body:
+                result = evaluate_ast(node, state, static_tools, custom_tools, authorized_imports)
+            state["_print_outputs"].value = truncate_content(
+                str(state["_print_outputs"]), max_length=max_print_outputs_length
+            )
+            is_final_answer = False
+            return result, is_final_answer
+        except FinalAnswerException as e:
+            state["_print_outputs"].value = truncate_content(
+                str(state["_print_outputs"]), max_length=max_print_outputs_length
+            )
+            is_final_answer = True
+            return e.value, is_final_answer
+        except Exception as e:
+            state["_print_outputs"].value = truncate_content(
+                str(state["_print_outputs"]), max_length=max_print_outputs_length
+            )
+            raise InterpreterError(
+                f"Code execution failed at line '{ast.get_source_segment(code, node)}' due to: {type(e).__name__}: {e}"
+            )
+
+    # Apply timeout if specified
+    if timeout_seconds is not None:
+        _execute_code = timeout(timeout_seconds)(_execute_code)
+
+    return _execute_code()
 
 
 @dataclass
@@ -1620,10 +1752,10 @@ class LocalPythonExecutor(PythonExecutor):
     """
     Executor of Python code in a local environment.
 
-    This executor evaluates Python code with restricted access to imports and built-in functions,
-    making it suitable for running untrusted code. It maintains state between executions,
-    allows for custom tools and functions to be made available to the code, and captures
-    print outputs separately from return values.
+    This executor evaluates Python code with restricted access to imports and built-in functions.
+    It is not a security sandbox: for isolated execution of untrusted code, use a remote executor.
+    It maintains state between executions, allows for custom tools and functions to be made available
+    to the code, and captures print outputs separately from return values.
 
     Args:
         additional_authorized_imports (`list[str]`):
@@ -1632,6 +1764,8 @@ class LocalPythonExecutor(PythonExecutor):
             Maximum length of the print outputs.
         additional_functions (`dict[str, Callable]`, *optional*):
             Additional Python functions to be added to the executor.
+        timeout_seconds (`int`, *optional*, defaults to `MAX_EXECUTION_TIME_SECONDS`):
+            Maximum time in seconds allowed for code execution. Set to `None` to disable timeout.
     """
 
     def __init__(
@@ -1639,6 +1773,7 @@ class LocalPythonExecutor(PythonExecutor):
         additional_authorized_imports: list[str],
         max_print_outputs_length: int | None = None,
         additional_functions: dict[str, Callable] | None = None,
+        timeout_seconds: int | None = MAX_EXECUTION_TIME_SECONDS,
     ):
         self.custom_tools = {}
         self.state = {"__name__": "__main__"}
@@ -1650,6 +1785,7 @@ class LocalPythonExecutor(PythonExecutor):
         self._check_authorized_imports_are_installed()
         self.static_tools = None
         self.additional_functions = additional_functions or {}
+        self.timeout_seconds = timeout_seconds
 
     def _check_authorized_imports_are_installed(self):
         """
@@ -1679,6 +1815,7 @@ class LocalPythonExecutor(PythonExecutor):
             state=self.state,
             authorized_imports=self.authorized_imports,
             max_print_outputs_length=self.max_print_outputs_length,
+            timeout_seconds=self.timeout_seconds,
         )
         logs = str(self.state["_print_outputs"])
         return CodeOutput(output=output, logs=logs, is_final_answer=is_final_answer)

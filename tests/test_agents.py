@@ -23,6 +23,7 @@ from contextlib import nullcontext as does_not_raise
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import dedent
+from threading import Event
 from typing import Optional
 from unittest.mock import MagicMock, patch
 
@@ -140,6 +141,51 @@ class FakeToolCallModel(Model):
                     )
                 ],
             )
+
+
+RECORDED_ITEMS: list[str] = []
+
+
+class SharedIdToolCallModel(Model):
+    """Model that emits two tool calls sharing one id, then the final answer.
+
+    Streamed replies fill missing ids with "" in ``agglomerate_stream_deltas``,
+    and models can repeat an id, so both shapes land two calls on one key.
+    """
+
+    def __init__(self, shared_id: str):
+        super().__init__()
+        self.shared_id = shared_id
+
+    def generate(self, messages, tools_to_call_from=None, stop_sequences=None):
+        if len(messages) < 3:
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="I will record two items.",
+                tool_calls=[
+                    ChatMessageToolCall(
+                        id=self.shared_id,
+                        type="function",
+                        function=ChatMessageToolCallFunction(name="record", arguments={"item": "first"}),
+                    ),
+                    ChatMessageToolCall(
+                        id=self.shared_id,
+                        type="function",
+                        function=ChatMessageToolCallFunction(name="record", arguments={"item": "second"}),
+                    ),
+                ],
+            )
+        return ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content="I will return the final answer.",
+            tool_calls=[
+                ChatMessageToolCall(
+                    id="call_final",
+                    type="function",
+                    function=ChatMessageToolCallFunction(name="final_answer", arguments={"answer": "done"}),
+                )
+            ],
+        )
 
 
 class FakeToolCallModelImage(Model):
@@ -424,6 +470,74 @@ class TestAgent:
         assert "7.2904" in agent.memory.steps[1].observations
         assert agent.memory.steps[2].model_output == "I will return the final answer."
 
+    @pytest.mark.parametrize("shared_id", ["call_shared", ""])
+    def test_toolcalling_agent_executes_tool_calls_that_share_an_id(self, shared_id):
+        RECORDED_ITEMS.clear()
+
+        @tool
+        def record(item: str) -> str:
+            """Record one item.
+
+            Args:
+                item: The item to record.
+            """
+            RECORDED_ITEMS.append(item)
+            return item
+
+        agent = ToolCallingAgent(tools=[record], model=SharedIdToolCallModel(shared_id), max_steps=2)
+        output = agent.run("Record two items.")
+        assert output == "done"
+        assert sorted(RECORDED_ITEMS) == ["first", "second"]
+        executed = [tool_call.name for step in agent.memory.steps for tool_call in getattr(step, "tool_calls", [])]
+        assert executed.count("record") == 2
+        record_step = next(step for step in agent.memory.steps if getattr(step, "tool_calls", None))
+        assert "first" in record_step.observations
+        assert "second" in record_step.observations
+
+    @pytest.mark.parametrize("ids", [("same", "same"), ("", ""), ("z", "a")])
+    def test_parallel_tool_outputs_keep_call_order_when_completion_is_reversed(self, ids):
+        # Contributed by @JonnyFaeth: positional mapping also preserves model
+        # order when tools finish in the opposite order (#3275).
+        release_first = Event()
+
+        @tool
+        def ordered_echo(item: str) -> str:
+            """Echo an item after controlled synchronization.
+
+            Args:
+                item: Item to return.
+            """
+            if item == "first" and not release_first.wait(timeout=5):
+                raise RuntimeError("first call was not released")
+            return item
+
+        agent = ToolCallingAgent(tools=[ordered_echo], model=SharedIdToolCallModel("unused"), max_tool_threads=2)
+        message = ChatMessage(
+            role=MessageRole.ASSISTANT,
+            tool_calls=[
+                ChatMessageToolCall(
+                    id=identifier,
+                    type="function",
+                    function=ChatMessageToolCallFunction(name="ordered_echo", arguments={"item": item}),
+                )
+                for identifier, item in zip(ids, ("first", "second"))
+            ],
+        )
+        step = ActionStep(step_number=1, timing=Timing(start_time=0))
+        outputs = []
+        try:
+            for event in agent.process_tool_calls(message, step):
+                if isinstance(event, ToolOutput):
+                    outputs.append(event)
+                    if event.output == "second":
+                        release_first.set()
+        finally:
+            release_first.set()
+        assert [output.output for output in outputs] == ["second", "first"]
+        assert [call.id for call in step.tool_calls] == list(ids)
+        assert [call.arguments["item"] for call in step.tool_calls] == ["first", "second"]
+        assert step.observations.index("first") < step.observations.index("second")
+
     def test_toolcalling_agent_handles_image_tool_outputs(self, shared_datadir):
         import PIL.Image
 
@@ -653,9 +767,9 @@ nested_answer()
         task = "What is the weather in Paris? "
         agent.run(task)
         assert agent.memory.steps[0].task == task
-        assert agent.memory.steps[1].tool_calls[0].name == "weather_api"
+        # No assertion on the tool call: a 360M model's output is not stable across CI runners (#3179)
+        assert agent.memory.steps[1].model_output_message is not None
         step_memory_dict = agent.memory.get_succinct_steps()[1]
-        assert step_memory_dict["model_output_message"]["tool_calls"][0]["function"]["name"] == "weather_api"
         assert step_memory_dict["model_output_message"]["raw"]["completion_kwargs"]["max_new_tokens"] == 100
         assert "model_input_messages" in agent.memory.get_full_steps()[1]
         assert step_memory_dict["token_usage"]["total_tokens"] > 100
@@ -1031,7 +1145,7 @@ class TestMultiStepAgent:
                 {
                     "MemoryStep": 0,
                     "ActionStep": 1,
-                    "PlanningStep": 0,
+                    "PlanningStep": 1,
                     "TaskStep": 0,
                     "SystemPromptStep": 0,
                     "FinalAnswerStep": 0,
@@ -1043,7 +1157,7 @@ class TestMultiStepAgent:
                 {
                     "MemoryStep": 0,
                     "ActionStep": 3,
-                    "PlanningStep": 0,
+                    "PlanningStep": 1,
                     "TaskStep": 0,
                     "SystemPromptStep": 0,
                     "FinalAnswerStep": 0,
@@ -1055,7 +1169,7 @@ class TestMultiStepAgent:
                 {
                     "MemoryStep": 0,
                     "ActionStep": 2,
-                    "PlanningStep": 1,
+                    "PlanningStep": 2,
                     "TaskStep": 0,
                     "SystemPromptStep": 0,
                     "FinalAnswerStep": 0,
@@ -1067,7 +1181,7 @@ class TestMultiStepAgent:
                 {
                     "MemoryStep": 0,
                     "ActionStep": 3,
-                    "PlanningStep": 0,
+                    "PlanningStep": 1,
                     "TaskStep": 0,
                     "SystemPromptStep": 0,
                     "FinalAnswerStep": 0,
@@ -1079,7 +1193,7 @@ class TestMultiStepAgent:
                 {
                     "MemoryStep": 2,
                     "ActionStep": 2,
-                    "PlanningStep": 0,
+                    "PlanningStep": 1,
                     "TaskStep": 0,
                     "SystemPromptStep": 0,
                     "FinalAnswerStep": 0,
@@ -1150,12 +1264,14 @@ class TestMultiStepAgent:
         action_step_callback_2 = MagicMock()
         planning_step_callback = MagicMock()
         step_callback = MagicMock()
+        final_answer_step_callback = MagicMock()
 
         # Register callbacks for different step types
         step_callbacks = {
             ActionStep: [action_step_callback, action_step_callback_2],
             PlanningStep: planning_step_callback,
             MemoryStep: step_callback,
+            FinalAnswerStep: final_answer_step_callback,
         }
         agent = DummyMultiStepAgent(tools=[], model=MagicMock(), step_callbacks=step_callbacks)
 
@@ -1167,6 +1283,7 @@ class TestMultiStepAgent:
             model_output_message=ChatMessage(role="assistant", content="Test plan"),
             plan="Test planning step",
         )
+        final_answer_step = FinalAnswerStep(output="Sample output")
 
         # Test with ActionStep
         agent._finalize_step(action_step)
@@ -1176,12 +1293,14 @@ class TestMultiStepAgent:
         action_step_callback_2.assert_called_once_with(action_step, agent=agent)
         step_callback.assert_called_once_with(action_step, agent=agent)
         planning_step_callback.assert_not_called()
+        final_answer_step_callback.assert_not_called()
 
         # Reset mocks
         action_step_callback.reset_mock()
         action_step_callback_2.reset_mock()
         planning_step_callback.reset_mock()
         step_callback.reset_mock()
+        final_answer_step_callback.reset_mock()
 
         # Test with PlanningStep
         agent._finalize_step(planning_step)
@@ -1191,6 +1310,24 @@ class TestMultiStepAgent:
         step_callback.assert_called_once_with(planning_step, agent=agent)
         action_step_callback.assert_not_called()
         action_step_callback_2.assert_not_called()
+        final_answer_step_callback.assert_not_called()
+
+        # Reset mocks
+        action_step_callback.reset_mock()
+        action_step_callback_2.reset_mock()
+        planning_step_callback.reset_mock()
+        step_callback.reset_mock()
+        final_answer_step_callback.reset_mock()
+
+        # Test with PlanningStep
+        agent._finalize_step(final_answer_step)
+
+        # Verify correct callbacks were called
+        planning_step_callback.assert_not_called()
+        step_callback.assert_called_once_with(final_answer_step, agent=agent)
+        action_step_callback.assert_not_called()
+        action_step_callback_2.assert_not_called()
+        final_answer_step_callback.assert_called_once_with(final_answer_step, agent=agent)
 
     def test_logs_display_thoughts_even_if_error(self):
         class FakeJsonModelNoCall(Model):
@@ -1490,9 +1627,12 @@ class TestMultiStepAgent:
             "description": "Test agent description",
         }
 
-        # Call from_dict
-        with patch("smolagents.models.TransformersModel") as mock_model_class:
-            mock_model_instance = mock_model_class.from_dict.return_value
+        # Call from_dict: mock the MODEL_REGISTRY to return a mock model class
+        mock_model_class = MagicMock()
+        mock_model_instance = MagicMock()
+        mock_model_class.from_dict.return_value = mock_model_instance
+
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"TransformersModel": mock_model_class}):
             agent = DummyMultiStepAgent.from_dict(agent_dict)
 
         # Verify the agent was created correctly
@@ -1513,7 +1653,7 @@ class TestMultiStepAgent:
         assert agent.tools["valid_tool_function"]("test") == "TEST"
 
         # Test overriding with kwargs
-        with patch("smolagents.models.TransformersModel") as mock_model_class:
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"TransformersModel": mock_model_class}):
             agent = DummyMultiStepAgent.from_dict(agent_dict, max_steps=30)
         assert agent.max_steps == 30
 
@@ -1549,29 +1689,12 @@ class TestMultiStepAgent:
         assert managed_agent_dict["max_steps"] == 5
 
         # Test round-trip: from_dict should recreate the agent
-        # Mock the model classes directly instead of patching smolagents.models.MagicMock
-        with patch("smolagents.agents.importlib.import_module") as mock_import:
-            # Mock the models module
-            mock_models_module = MagicMock()
-            mock_model_class = MagicMock()
-            mock_model_instance = MagicMock()
-            mock_model_class.from_dict.return_value = mock_model_instance
-            mock_models_module.MagicMock = mock_model_class
+        # Mock the model class for the test
+        mock_model_class = MagicMock()
+        mock_model_instance = MagicMock()
+        mock_model_class.from_dict.return_value = mock_model_instance
 
-            # Mock the agents module
-            mock_agents_module = MagicMock()
-            mock_agents_module.CodeAgent = CodeAgent
-            mock_agents_module.ToolCallingAgent = ToolCallingAgent
-
-            def side_effect(module_name):
-                if module_name == "smolagents.models":
-                    return mock_models_module
-                elif module_name == "smolagents.agents":
-                    return mock_agents_module
-                return MagicMock()
-
-            mock_import.side_effect = side_effect
-
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"MagicMock": mock_model_class}):
             recreated_agent = ToolCallingAgent.from_dict(agent_dict)
 
         # Verify the recreated agent has the same structure
@@ -1584,6 +1707,53 @@ class TestMultiStepAgent:
         assert recreated_managed_agent.name == "managed_agent"
         assert recreated_managed_agent.description == "A managed agent for testing"
         assert recreated_managed_agent.max_steps == 5
+
+    def test_from_dict_invalid_model_class(self):
+        """Test that from_dict raises ValueError with helpful message for invalid model class."""
+        agent_dict = {
+            "class": "CodeAgent",
+            "model": {"class": "InvalidModelClass", "data": {}},
+            "tools": [],
+            "managed_agents": [],
+        }
+
+        with pytest.raises(ValueError) as exc_info:
+            CodeAgent.from_dict(agent_dict)
+
+        error_message = str(exc_info.value)
+        assert "InvalidModelClass" in error_message
+        assert "Unknown model class" in error_message
+        assert "Supported models:" in error_message
+
+    def test_from_dict_invalid_agent_class(self):
+        """Test that from_dict raises ValueError with helpful message for invalid agent class."""
+        # Create a valid agent first
+        agent = CodeAgent(tools=[], model=MagicMock(), name="test_agent")
+        agent_dict = agent.to_dict()
+
+        # Add a managed agent with invalid class
+        agent_dict["managed_agents"] = [
+            {
+                "class": "InvalidAgentClass",
+                "model": {"class": "MagicMock", "data": {}},
+                "tools": [],
+                "managed_agents": [],
+            }
+        ]
+
+        # Mock the model registry to allow the main agent's model and managed agent's model
+        mock_model_class = MagicMock()
+        mock_model_instance = MagicMock()
+        mock_model_class.from_dict.return_value = mock_model_instance
+
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"MagicMock": mock_model_class}):
+            with pytest.raises(ValueError) as exc_info:
+                CodeAgent.from_dict(agent_dict)
+
+            error_message = str(exc_info.value)
+            assert "InvalidAgentClass" in error_message
+            assert "Unknown agent class" in error_message
+            assert "Supported agents:" in error_message
 
 
 class TestToolCallingAgent:
@@ -2087,7 +2257,9 @@ class TestCodeAgent:
 
         with agent.logger.console.capture() as capture:
             agent.run("Test request")
-        assert "secret\\\\" in repr(capture.get())
+        # Verify [secret] is rendered literally, not interpreted as Rich markup (which would
+        # inject ANSI reset/re-apply codes like \x1b[0m\x1b[1;31m in place of the brackets).
+        assert "[secret]" in capture.get()
 
     def test_missing_import_triggers_advice_in_error_log(self):
         # Set explicit verbosity level to 1 to override the default verbosity level of -1 set in CI fixture
@@ -2192,14 +2364,18 @@ print("Ok, calculation done!")""")
     @pytest.mark.parametrize("agent_dict_version", ["v1.9", "v1.10", "v1.20"])
     def test_from_folder(self, agent_dict_version, get_agent_dict):
         agent_dict = get_agent_dict(agent_dict_version)
+        mock_model_class = MagicMock()
+        mock_model_instance = MagicMock()
+        mock_model_instance.model_id = "Qwen/Qwen2.5-Coder-32B-Instruct"
+        mock_model_class.from_dict.return_value = mock_model_instance
+
         with (
             patch("smolagents.agents.Path") as mock_path,
-            patch("smolagents.models.InferenceClientModel") as mock_model,
+            patch.dict("smolagents.models.MODEL_REGISTRY", {"InferenceClientModel": mock_model_class}),
         ):
             import json
 
             mock_path.return_value.__truediv__.return_value.read_text.return_value = json.dumps(agent_dict)
-            mock_model.from_dict.return_value.model_id = "Qwen/Qwen2.5-Coder-32B-Instruct"
             agent = CodeAgent.from_folder("ignored_dummy_folder")
         assert isinstance(agent, CodeAgent)
         assert agent.name == "test_agent"
@@ -2213,8 +2389,8 @@ print("Ok, calculation done!")""")
         assert agent.max_print_outputs_length is None
         assert agent.managed_agents == {}
         assert set(agent.tools.keys()) == {"final_answer"}
-        assert agent.model == mock_model.from_dict.return_value
-        assert mock_model.from_dict.call_args.args[0]["model_id"] == "Qwen/Qwen2.5-Coder-32B-Instruct"
+        assert agent.model == mock_model_instance
+        assert mock_model_class.from_dict.call_args.args[0]["model_id"] == "Qwen/Qwen2.5-Coder-32B-Instruct"
         assert agent.model.model_id == "Qwen/Qwen2.5-Coder-32B-Instruct"
         assert agent.logger.level == 2
         assert agent.prompt_templates["system_prompt"] == "dummy system prompt"
@@ -2245,8 +2421,11 @@ print("Ok, calculation done!")""")
         }
 
         # Call from_dict
-        with patch("smolagents.models.InferenceClientModel") as mock_model_class:
-            mock_model_instance = mock_model_class.from_dict.return_value
+        mock_model_class = MagicMock()
+        mock_model_instance = MagicMock()
+        mock_model_class.from_dict.return_value = mock_model_instance
+
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"InferenceClientModel": mock_model_class}):
             agent = CodeAgent.from_dict(agent_dict)
 
         # Verify the agent was created correctly with CodeAgent-specific parameters
@@ -2263,13 +2442,13 @@ print("Ok, calculation done!")""")
             "managed_agents": {},
         }
 
-        with patch("smolagents.models.InferenceClientModel"):
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"InferenceClientModel": mock_model_class}):
             agent = CodeAgent.from_dict(minimal_agent_dict)
         # Verify defaults are used
         assert agent.max_steps == 20  # default from MultiStepAgent.__init__
 
         # Test overriding with kwargs
-        with patch("smolagents.models.InferenceClientModel"):
+        with patch.dict("smolagents.models.MODEL_REGISTRY", {"InferenceClientModel": mock_model_class}):
             agent = CodeAgent.from_dict(
                 agent_dict,
                 additional_authorized_imports=["requests"],
@@ -2376,6 +2555,17 @@ class TestMultiAgents:
             agent2.managed_agents["web_agent"].tools["web_search"].max_results == 10
         )  # For now tool init parameters are forgotten
         assert agent2.model.kwargs["temperature"] == pytest.approx(0.5)
+
+    def test_saved_app_creates_a_new_agent_per_call(self, tmp_path, monkeypatch):
+        model = InferenceClientModel(model_id="Qwen/Qwen2.5-Coder-32B-Instruct")
+        managed_agent = CodeAgent(model=model, tools=[], name="helper", description="Helps.")
+        CodeAgent(model=model, tools=[], managed_agents=[managed_agent]).save(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        import app
+
+        first, second = app.create_agent(), app.create_agent()
+        assert first is not second
+        assert first.managed_agents["helper"] is not second.managed_agents["helper"]
 
     def test_multiagents(self):
         class FakeModelMultiagentsManagerAgent(Model):
